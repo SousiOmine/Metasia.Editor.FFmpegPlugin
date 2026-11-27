@@ -6,7 +6,7 @@ namespace FFmpegPlugin;
 
 internal sealed class AudioSession : IDisposable
 {
-    private const int TargetChannelCount = 2;
+    private const int DefaultChannelCount = 2;
     private const long CacheWindowSamples = 441000;
     private const long CachePrerollSamples = 6615;
 
@@ -15,6 +15,7 @@ internal sealed class AudioSession : IDisposable
     private readonly string _mediaPath;
     private bool _disposed;
     private int _cachedSampleRate;
+    private int _resolvedChannelCount;
     private AudioChunkCache? _cache;
 
     public AudioSession(string ffmpegPath, string mediaPath)
@@ -130,13 +131,17 @@ internal sealed class AudioSession : IDisposable
             psi.ArgumentList.Add("-t");
             psi.ArgumentList.Add(durationArg);
         }
+        int channelCount = ResolveChannelCount();
+
         psi.ArgumentList.Add("-vn");
+        psi.ArgumentList.Add("-af");
+        psi.ArgumentList.Add($"aformat=channel_layouts={GetChannelLayoutName(channelCount)}");
         psi.ArgumentList.Add("-f");
         psi.ArgumentList.Add("f64le");
         psi.ArgumentList.Add("-acodec");
         psi.ArgumentList.Add("pcm_f64le");
         psi.ArgumentList.Add("-ac");
-        psi.ArgumentList.Add("2");
+        psi.ArgumentList.Add(channelCount.ToString(CultureInfo.InvariantCulture));
         psi.ArgumentList.Add("-ar");
         psi.ArgumentList.Add(sampleRate.ToString(CultureInfo.InvariantCulture));
         psi.ArgumentList.Add("pipe:1");
@@ -161,12 +166,101 @@ internal sealed class AudioSession : IDisposable
         int sampleCountResult = bytes.Length / sizeof(double);
         if (sampleCountResult <= 0)
         {
-            return new AudioChunk(new AudioFormat(sampleRate, TargetChannelCount), 0);
+            return new AudioChunk(new AudioFormat(sampleRate, channelCount), 0);
         }
 
         double[] samples = new double[sampleCountResult];
         Buffer.BlockCopy(bytes, 0, samples, 0, sampleCountResult * sizeof(double));
-        return new AudioChunk(new AudioFormat(sampleRate, TargetChannelCount), samples);
+        return new AudioChunk(new AudioFormat(sampleRate, channelCount), samples);
+    }
+
+    /// <summary>
+    /// 音声ソースのチャンネル数を返す。1・2・6のときだけその数を維持し、それ以外は2に落とす。
+    /// 6のときの並び順はMetasiaの内部順序であるWAVEFORMATEXTENSIBLEの5.1に揃える。
+    /// </summary>
+    private int ResolveChannelCount()
+    {
+        lock (_sync)
+        {
+            if (_resolvedChannelCount > 0)
+            {
+                return _resolvedChannelCount;
+            }
+
+            int probed = ProbeChannelCount() ?? DefaultChannelCount;
+            _resolvedChannelCount = probed switch
+            {
+                1 => 1,
+                2 => 2,
+                6 => 6,
+                _ => DefaultChannelCount,
+            };
+            return _resolvedChannelCount;
+        }
+    }
+
+    private static string GetChannelLayoutName(int channelCount) => channelCount switch
+    {
+        1 => "mono",
+        6 => "5.1",
+        _ => "stereo",
+    };
+
+    private int? ProbeChannelCount()
+    {
+        string ffprobePath = FfmpegPathResolver.ResolveFfprobe(
+            Path.GetDirectoryName(_ffmpegPath) ?? AppContext.BaseDirectory);
+        if (!File.Exists(ffprobePath))
+        {
+            return null;
+        }
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = ffprobePath,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+
+        psi.ArgumentList.Add("-v");
+        psi.ArgumentList.Add("error");
+        psi.ArgumentList.Add("-select_streams");
+        psi.ArgumentList.Add("a:0");
+        psi.ArgumentList.Add("-show_entries");
+        psi.ArgumentList.Add("stream=channels");
+        psi.ArgumentList.Add("-of");
+        psi.ArgumentList.Add("default=nokey=1:noprint_wrappers=1");
+        psi.ArgumentList.Add(_mediaPath);
+
+        try
+        {
+            using var process = new Process { StartInfo = psi };
+            process.Start();
+            string output = process.StandardOutput.ReadToEnd();
+            process.StandardError.ReadToEnd();
+            if (!process.WaitForExit(5000))
+            {
+                process.Kill();
+                return null;
+            }
+
+            if (process.ExitCode != 0)
+            {
+                return null;
+            }
+
+            string value = output.Trim();
+            return int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int channels) && channels > 0
+                ? channels
+                : null;
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"ProbeChannelCount error: {ex.Message}");
+            return null;
+        }
     }
 
     private static AudioChunk SliceChunk(AudioChunk source, long sourceStartSample, double requestStartSample, long requestSampleCount)

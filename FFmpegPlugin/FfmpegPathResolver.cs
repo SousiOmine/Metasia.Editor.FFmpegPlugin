@@ -3,9 +3,13 @@ namespace FFmpegPlugin;
 internal static class FfmpegPathResolver
 {
     internal static string Resolve(string pluginDirectory)
-    {
-        string executableName = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
+        => Resolve(pluginDirectory, OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg");
 
+    internal static string ResolveFfprobe(string pluginDirectory)
+        => Resolve(pluginDirectory, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe");
+
+    private static string Resolve(string pluginDirectory, string executableName)
+    {
         string pluginPath = Path.Combine(pluginDirectory, executableName);
         if (File.Exists(pluginPath))
         {

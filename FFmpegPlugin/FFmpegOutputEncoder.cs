@@ -15,7 +15,7 @@ namespace FFmpegPlugin;
 public sealed class FFmpegOutputEncoder : EncoderBase
 {
     private const int AudioSampleRate = 48000;
-    private const int AudioChannelCount = 2;
+    private const int DefaultAudioChannelCount = 2;
     private const int AudioBitsPerSample = 16;
     private const long AudioChunkSampleCount = AudioSampleRate * 5L;
     private const double FrameStageWeight = 0.6;
@@ -47,6 +47,7 @@ public sealed class FFmpegOutputEncoder : EncoderBase
     private Task? _encodingTask;
     private Process? _ffmpegProcess;
     private double _projectFramerate = 30.0;
+    private int _audioChannelCount = DefaultAudioChannelCount;
     private int _projectWidth;
     private int _projectHeight;
     private int _outputWidth;
@@ -78,6 +79,7 @@ public sealed class FFmpegOutputEncoder : EncoderBase
         }
 
         _projectFramerate = project.Info.Framerate;
+        _audioChannelCount = ProjectAudioChannels is 1 or 2 or 6 ? ProjectAudioChannels : DefaultAudioChannelCount;
         _projectWidth = (int)project.Info.Size.Width;
         _projectHeight = (int)project.Info.Size.Height;
         _outputWidth = _settings.OutputWidth ?? _projectWidth;
@@ -311,7 +313,7 @@ public sealed class FFmpegOutputEncoder : EncoderBase
         using var stream = File.Create(wavPath);
         using var writer = new BinaryWriter(stream, Encoding.ASCII, leaveOpen: true);
 
-        WriteWavHeader(writer, dataByteLength: 0);
+        WriteWavHeader(writer, dataByteLength: 0, _audioChannelCount);
 
         long writtenSamples = 0;
         long totalDataBytes = 0;
@@ -328,7 +330,7 @@ public sealed class FFmpegOutputEncoder : EncoderBase
                 writtenSamples,
                 chunkSampleCount,
                 AudioSampleRate,
-                AudioChannelCount,
+                _audioChannelCount,
                 cancellationToken).ConfigureAwait(false);
 
             var getAudioMs = chunkSw.ElapsedMilliseconds;
@@ -356,7 +358,7 @@ public sealed class FFmpegOutputEncoder : EncoderBase
         }
 
         stream.Seek(0, SeekOrigin.Begin);
-        WriteWavHeader(writer, totalDataBytes);
+        WriteWavHeader(writer, totalDataBytes, _audioChannelCount);
     }
 
     private async Task EncodeVideoOnlyAsync(string tempVideoPath, CancellationToken cancellationToken)
@@ -715,6 +717,13 @@ public sealed class FFmpegOutputEncoder : EncoderBase
         psi.ArgumentList.Add("-b:a");
         psi.ArgumentList.Add(effectiveSettings.AudioBitrate);
 
+        // MP3は2チャンネルまでしか扱えないため、多チャンネルのプロジェクトでは出力側でステレオへ落とす
+        if (_audioChannelCount > 2 && IsStereoOnlyAudioCodec(effectiveSettings.AudioCodec))
+        {
+            psi.ArgumentList.Add("-ac");
+            psi.ArgumentList.Add("2");
+        }
+
         if (effectiveSettings.EnableFastStart)
         {
             if (containerFormat == FFmpegOutputContainer.Mp4 || containerFormat == FFmpegOutputContainer.Mov)
@@ -777,11 +786,15 @@ public sealed class FFmpegOutputEncoder : EncoderBase
         }
     }
 
-    private static void WriteWavHeader(BinaryWriter writer, long dataByteLength)
+    private static void WriteWavHeader(BinaryWriter writer, long dataByteLength, int channelCount)
     {
-        var blockAlign = (short)(AudioChannelCount * (AudioBitsPerSample / 8));
+        var blockAlign = (short)(channelCount * (AudioBitsPerSample / 8));
         var byteRate = AudioSampleRate * blockAlign;
-        var riffSize = checked((int)(36 + dataByteLength));
+        // 3チャンネル以上のときはWAVEFORMATEXTENSIBLEでチャンネルマスクを書く。
+        // これがないとffmpegはチャンネル数から既定のレイアウトを推測するだけで、並び順を確定できない。
+        bool useExtensible = channelCount > 2;
+        int fmtChunkSize = useExtensible ? 40 : 16;
+        var riffSize = checked((int)(20 + fmtChunkSize + dataByteLength));
         var dataSize = checked((int)dataByteLength);
 
         writer.Write(Encoding.ASCII.GetBytes("RIFF"));
@@ -789,17 +802,44 @@ public sealed class FFmpegOutputEncoder : EncoderBase
         writer.Write(Encoding.ASCII.GetBytes("WAVE"));
 
         writer.Write(Encoding.ASCII.GetBytes("fmt "));
-        writer.Write(16);
-        writer.Write((short)1);
-        writer.Write((short)AudioChannelCount);
+        writer.Write(fmtChunkSize);
+        writer.Write((short)(useExtensible ? 0xFFFE : 1));
+        writer.Write((short)channelCount);
         writer.Write(AudioSampleRate);
         writer.Write(byteRate);
         writer.Write(blockAlign);
         writer.Write((short)AudioBitsPerSample);
 
+        if (useExtensible)
+        {
+            writer.Write((short)22);
+            writer.Write((short)AudioBitsPerSample);
+            writer.Write(GetChannelMask(channelCount));
+            // KSDATAFORMAT_SUBTYPE_PCM
+            writer.Write(new byte[]
+            {
+                0x01, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+                0x10, 0x00,
+                0x80, 0x00,
+                0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+            });
+        }
+
         writer.Write(Encoding.ASCII.GetBytes("data"));
         writer.Write(dataSize);
     }
+
+    private static bool IsStereoOnlyAudioCodec(string audioCodec) =>
+        audioCodec is "libmp3lame" or "mp3";
+
+    private static int GetChannelMask(int channelCount) => channelCount switch
+    {
+        1 => 0x4,   // SPEAKER_FRONT_CENTER
+        2 => 0x3,   // FL | FR
+        6 => 0x3F,  // FL | FR | FC | LFE | BL | BR
+        _ => 0,
+    };
 
     private static byte[] ToPcm16Bytes(IAudioChunk chunk, long sampleCount)
     {
